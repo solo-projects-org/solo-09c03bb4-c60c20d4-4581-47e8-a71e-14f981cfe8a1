@@ -68,6 +68,15 @@ CREATE TABLE IF NOT EXISTS imports (
     created_at TEXT NOT NULL
 );
 
+-- 树结构索引缓存（跨进程共享）：以树结构哈希为键，保存每个节点的子树
+-- 末端数/总户数与有序末端列表。更正/撤回停运单不改树，同一棵树直接复用；
+-- 换树产生新哈希、新条目。表内容可随时删除，缺失时按当前树重算并回填。
+CREATE TABLE IF NOT EXISTS tree_index_cache (
+    tree_hash TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_outages_node ON outages(node);
 CREATE INDEX IF NOT EXISTS idx_outages_status ON outages(status);
 CREATE INDEX IF NOT EXISTS idx_history_outage ON outage_history(outage_id);

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -94,6 +95,84 @@ class Tree:
 
     def household_count(self, node: str) -> int:
         return int(self.households.get(node, 0))
+
+
+@dataclass(frozen=True)
+class TreeIndex:
+    """树结构的可复用索引：结构哈希、各节点子树末端数/总户数、末端有序列表。
+
+    - subtree_leaf_count[node] / subtree_households[node] 自底向上 DP 一次算完，
+      更正/撤回停运单不改变树结构，同一棵树可跨请求、跨进程复用。
+    - tree_hash 只由规范化的 (node,parent,households) 行决定，作为持久化缓存键。
+    """
+
+    tree_hash: str
+    leaves: Tuple[str, ...]
+    subtree_leaf_count: Dict[str, int]
+    subtree_households: Dict[str, int]
+    leaf_count: int
+    total_households: int
+
+    @classmethod
+    def build(cls, tree: Tree) -> "TreeIndex":
+        check_tree(tree)
+        children = tree.children_of()
+        leaf_count: Dict[str, int] = {}
+        households: Dict[str, int] = {}
+        # 后序遍历：先子后父，父节点结果由直接子节点汇总。
+        order: List[str] = []
+        stack: List[str] = [next(n for n, p in tree.parent.items() if p is None)]
+        while stack:
+            current = stack.pop()
+            order.append(current)
+            stack.extend(sorted(children.get(current, ())))
+        for current in reversed(order):
+            kids = children.get(current)
+            if not kids:
+                leaf_count[current] = 1
+                households[current] = tree.household_count(current)
+            else:
+                leaf_count[current] = sum(leaf_count[k] for k in kids)
+                households[current] = sum(households[k] for k in kids)
+        leaves = tuple(node for node in tree.parent if not children.get(node))
+        return cls(
+            tree_hash=cls.hash_tree(tree),
+            leaves=leaves,
+            subtree_leaf_count=leaf_count,
+            subtree_households=households,
+            leaf_count=leaf_count[order[0]],
+            total_households=households[order[0]],
+        )
+
+    @staticmethod
+    def hash_tree(tree: Tree) -> str:
+        payload = "\n".join(
+            f"{node}\x1f{tree.parent[node] if tree.parent[node] is not None else ''}\x1f"
+            f"{tree.household_count(node)}"
+            for node in sorted(tree.parent)
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def to_json_dict(self) -> dict:
+        return {
+            "tree_hash": self.tree_hash,
+            "leaves": list(self.leaves),
+            "subtree_leaf_count": self.subtree_leaf_count,
+            "subtree_households": self.subtree_households,
+            "leaf_count": self.leaf_count,
+            "total_households": self.total_households,
+        }
+
+    @classmethod
+    def from_json_dict(cls, data: dict) -> "TreeIndex":
+        return cls(
+            tree_hash=str(data["tree_hash"]),
+            leaves=tuple(data["leaves"]),
+            subtree_leaf_count={k: int(v) for k, v in data["subtree_leaf_count"].items()},
+            subtree_households={k: int(v) for k, v in data["subtree_households"].items()},
+            leaf_count=int(data["leaf_count"]),
+            total_households=int(data["total_households"]),
+        )
 
 
 def check_tree(tree: Tree) -> None:
@@ -243,16 +322,29 @@ def analyze_outage(
 
     仅核对原单时段（window 默认即该单半开区间，且被裁剪到原单时段内）
     和所辖末端（路径包含该单节点的末端）。
+
+    默认窗口走分组批量引擎（同组末端只做一次区间核算）；显式传入 window
+    时保留逐末端的旧实现（仅测试/特殊调用使用）。
     """
+    if window is not None:
+        return _analyze_outage_with_window(tree, outages, outage_id, window)
+    batch = analyze_all(tree, outages, targets=[outage_id])
+    if outage_id not in batch.analyses:
+        raise KeyError(f"未知停运单：{outage_id}")
+    return batch.analyses[outage_id]
+
+
+def _analyze_outage_with_window(
+    tree: Tree,
+    outages: Sequence[Outage],
+    outage_id: str,
+    window: Sequence[iv.Interval],
+) -> OutageAnalysis:
+    """显式窗口下的逐末端核算（旧实现，窗口会被裁剪到原单时段）。"""
     target = next((o for o in outages if o.outage_id == outage_id), None)
     if target is None:
         raise KeyError(f"未知停运单：{outage_id}")
-
-    if window is None:
-        full_window = [target.span]
-    else:
-        full_window = iv.clip(window, [target.span])
-    full_window = iv.normalize(full_window)
+    full_window = iv.normalize(iv.clip(window, [target.span]))
     if not full_window:
         raise DataError("核对窗口与原单时段无交集")
 
@@ -273,11 +365,10 @@ def analyze_outage(
 
         blocked = iv.union(others_by_id.values())
         restored = iv.subtract(full_window, blocked)
-        still_blocked = blocked
 
         blockers: List[Tuple[str, List[iv.Interval]]] = []
         for oid in sorted(others_by_id):
-            overlap = iv.intersect(others_by_id[oid], still_blocked)
+            overlap = iv.intersect(others_by_id[oid], blocked)
             if overlap:
                 blockers.append((oid, overlap))
 
@@ -285,8 +376,181 @@ def analyze_outage(
             leaf=leaf,
             households=households,
             restored=restored,
-            still_blocked=still_blocked,
+            still_blocked=blocked,
             blockers=blockers,
         ))
-
     return analysis
+
+
+@dataclass
+class SummaryRow:
+    """每单一行的汇总口径（与 analysis.csv 列一一对应，零户末端照计）。"""
+
+    outage: Outage
+    restored_household_minutes: int
+    still_blocked_household_minutes: int
+    affected_leaves: int
+    still_blocked_leaves: int
+    blocking_outages: List[str]
+
+
+@dataclass
+class _GroupCalc:
+    """一个末端分组的区间核算结果：组内所有末端共享同一套区间与阻断单。"""
+
+    key: frozenset
+    leaves: List[str]
+    restored: List[iv.Interval]
+    still_blocked: List[iv.Interval]
+    blockers: List[Tuple[str, List[iv.Interval]]]
+    households: int = 0
+    restored_household_minutes: int = 0
+    still_blocked_household_minutes: int = 0
+    blocked_leaf_count: int = 0
+
+
+@dataclass
+class BatchAnalysis:
+    """整批核算：逐单 OutageAnalysis 与每单汇总行来自同一次分组计算。"""
+
+    analyses: Dict[str, OutageAnalysis]
+    summaries: Dict[str, SummaryRow]
+    order: List[str]
+    group_count: int  # 实际触发区间核算的分组总数（分组效果的可观测指标）
+
+    def leaf_impact_rows(self) -> List[Tuple[Outage, LeafImpact]]:
+        """按传入停运单顺序、每单按末端顺序展开逐末端明细。"""
+        rows: List[Tuple[Outage, LeafImpact]] = []
+        for outage_id in self.order:
+            analysis = self.analyses[outage_id]
+            for leaf_impact in analysis.leaves:
+                rows.append((analysis.outage, leaf_impact))
+        return rows
+
+
+def analyze_all(
+    tree: Tree,
+    outages: Sequence[Outage],
+    targets: Optional[Sequence[str]] = None,
+    index: Optional[TreeIndex] = None,
+) -> BatchAnalysis:
+    """对一批停运单做分组复电核算。
+
+    分组规则：对目标单 T，所辖末端按“末端→电源路径上除 T 外的生效停运单
+    集合”分组。同组末端面对的阻断单与窗口完全相同，因此 union/subtract/
+    intersect 等区间核算每组只做一次；成片增加同组末端只增加 O(树深) 的
+    集合归并，不增加区间核算次数。零户末端照常入组、照常计数。
+    """
+    check_tree(tree)
+    index = index or TreeIndex.build(tree)
+    by_id: Dict[str, Outage] = {o.outage_id: o for o in outages}
+    by_node = index_outages(outages)
+    children = tree.children_of()
+
+    if targets is None:
+        target_ids = [o.outage_id for o in outages]
+    else:
+        target_ids = list(targets)
+
+    analyses: Dict[str, OutageAnalysis] = {}
+    summaries: Dict[str, SummaryRow] = {}
+    order: List[str] = []
+    total_groups = 0
+
+    for target_id in target_ids:
+        target = by_id.get(target_id)
+        if target is None:
+            raise KeyError(f"未知停运单：{target_id}")
+        full_window = iv.normalize([target.span])
+
+        # 自根向下的路径停运单集合 DP（剔除目标单自身）。
+        root = next(n for n, p in tree.parent.items() if p is None)
+        node_own: Dict[str, frozenset] = {
+            node: frozenset(
+                o.outage_id for o in by_node.get(node, ())
+                if o.outage_id != target_id
+            )
+            for node in tree.parent
+        }
+        path_sets: Dict[str, frozenset] = {root: node_own[root]}
+        topo: List[str] = [root]
+        for node in topo:
+            for kid in children.get(node, ()):
+                path_sets[kid] = path_sets[node] | node_own[kid]
+                topo.append(kid)
+
+        # 所辖末端（保持与 Tree.subtree_leaves 相同的 DFS 顺序）。
+        subtree_leaves = tree.subtree_leaves(target.node)
+        groups: Dict[frozenset, _GroupCalc] = {}
+        group_order: List[frozenset] = []
+        for leaf in subtree_leaves:
+            key = path_sets[leaf]
+            group = groups.get(key)
+            if group is None:
+                group = _GroupCalc(key=key, leaves=[], restored=[],
+                                   still_blocked=[], blockers=[])
+                groups[key] = group
+                group_order.append(key)
+            group.leaves.append(leaf)
+
+        # 每个分组只做一次区间核算。
+        blocking_union: Set[str] = set()
+        for key in group_order:
+            group = groups[key]
+            others_by_id: Dict[str, List[iv.Interval]] = {}
+            for oid in sorted(key):
+                other = by_id[oid]
+                spans = iv.intersect([other.span], full_window)
+                if spans:
+                    others_by_id[oid] = spans
+            blocked = iv.union(others_by_id.values())
+            restored = iv.subtract(full_window, blocked)
+            blockers: List[Tuple[str, List[iv.Interval]]] = []
+            for oid in sorted(others_by_id):
+                overlap = iv.intersect(others_by_id[oid], blocked)
+                if overlap:
+                    blockers.append((oid, overlap))
+            group.restored = restored
+            group.still_blocked = blocked
+            group.blockers = blockers
+            total_groups += 1
+            if blocked:
+                blocking_union.update(oid for oid, _ in blockers)
+                group.blocked_leaf_count = len(group.leaves)
+            restored_len = iv.total_length(restored)
+            blocked_len = iv.total_length(blocked)
+            group_households = sum(tree.household_count(leaf) for leaf in group.leaves)
+            group.households = group_households
+            group.restored_household_minutes = group_households * restored_len
+            group.still_blocked_household_minutes = group_households * blocked_len
+
+        # 逐末端结果：区间对象在同组内共享，末端顺序与旧实现完全一致。
+        analysis = OutageAnalysis(outage=target, window=full_window)
+        for leaf in subtree_leaves:
+            group = groups[path_sets[leaf]]
+            analysis.leaves.append(LeafImpact(
+                leaf=leaf,
+                households=tree.household_count(leaf),
+                restored=group.restored,
+                still_blocked=group.still_blocked,
+                blockers=group.blockers,
+            ))
+        analyses[target_id] = analysis
+
+        summaries[target_id] = SummaryRow(
+            outage=target,
+            restored_household_minutes=sum(g.restored_household_minutes for g in groups.values()),
+            still_blocked_household_minutes=sum(
+                g.still_blocked_household_minutes for g in groups.values()),
+            affected_leaves=index.subtree_leaf_count[target.node],
+            still_blocked_leaves=sum(g.blocked_leaf_count for g in groups.values()),
+            blocking_outages=sorted(blocking_union),
+        )
+        order.append(target_id)
+
+    return BatchAnalysis(
+        analyses=analyses,
+        summaries=summaries,
+        order=order,
+        group_count=total_groups,
+    )

@@ -17,9 +17,10 @@ from flask import (
     url_for,
 )
 
+from . import cache as cache_mod
 from . import db, importer, intervals as iv
 from .outage_logic import (
-    DataError, Outage, Tree, analyze_outage, check_tree, validate_all,
+    DataError, Outage, analyze_all, analyze_outage, check_tree, validate_all,
 )
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -356,6 +357,15 @@ def create_app(config: Optional[dict] = None) -> Flask:
     app.jinja_env.filters["duration"] = duration_label
     app.jinja_env.filters["hhmin"] = household_minutes_label
 
+    # 树索引缓存跨 gunicorn 进程共享（SQLite 持久层在同一数据卷）；
+    # 整批核算结果按已提交台账版本在进程内复用。
+    tree_index_cache = cache_mod.TreeIndexCache(
+        lambda: db.connect(app.config["DATABASE_PATH"])
+    )
+    batch_cache = cache_mod.BatchResultCache()
+    app.extensions["tree_index_cache"] = tree_index_cache
+    app.extensions["batch_cache"] = batch_cache
+
     def get_conn() -> sqlite3.Connection:
         return db.connect(app.config["DATABASE_PATH"])
 
@@ -597,6 +607,23 @@ def create_app(config: Optional[dict] = None) -> Flask:
             conn.close()
         return snapshot, snapshot.version
 
+    def _batch_analysis(snapshot: db.LedgerSnapshot):
+        """按快照版本复用整批核算结果；三个批量下载共用同一份结果。
+
+        快照在请求开始时一次性载入并固定：导出期间提交的更正/换树不会
+        影响本次导出，提交后的新下载读取新版本快照、未命中则重算。
+        """
+        tree = snapshot.tree
+
+        def builder():
+            active = snapshot.active_logic_outages()
+            index = tree_index_cache.get_or_build(tree)
+            return analyze_all(tree, active, index=index)
+
+        if tree is None:
+            return None
+        return batch_cache.get_or_build(snapshot.version, builder)
+
     def _csv_response(rows: Sequence[Sequence[object]], header: Sequence[str],
                       filename: str) -> Response:
         out = io.StringIO()
@@ -647,27 +674,19 @@ def create_app(config: Optional[dict] = None) -> Flask:
     @app.get("/download/analysis.csv")
     def download_analysis_csv():
         snapshot, version = _download_snapshot("analysis")
-        tree = snapshot.tree
+        batch = _batch_analysis(snapshot)
         rows = []
-        if tree is not None:
-            active = snapshot.active_logic_outages()
-            for o in snapshot.outages:
-                if o["status"] != "active":
-                    continue
-                try:
-                    analysis = analyze_outage(tree, active, o["outage_id"])
-                except (DataError, KeyError):
-                    continue
+        if batch is not None:
+            for outage_id in batch.order:
+                summary = batch.summaries[outage_id]
+                o = next(r for r in snapshot.outages if r["outage_id"] == outage_id)
                 rows.append([
                     o["outage_id"], o["node"], o["start_min"], o["end_min"],
-                    analysis.restored_household_minutes,
-                    analysis.still_blocked_household_minutes,
-                    len(analysis.leaves),
-                    len(analysis.still_blocked_leaves),
-                    ";".join(sorted({
-                        bid for li in analysis.still_blocked_leaves
-                        for bid, _ in li.blockers
-                    })),
+                    summary.restored_household_minutes,
+                    summary.still_blocked_household_minutes,
+                    summary.affected_leaves,
+                    summary.still_blocked_leaves,
+                    ";".join(summary.blocking_outages),
                 ])
         return _csv_response(
             rows,
@@ -680,33 +699,25 @@ def create_app(config: Optional[dict] = None) -> Flask:
     @app.get("/download/analysis_by_leaf.csv")
     def download_analysis_by_leaf_csv():
         snapshot, version = _download_snapshot("analysis")
-        tree = snapshot.tree
+        batch = _batch_analysis(snapshot)
         rows = []
-        if tree is not None:
-            active = snapshot.active_logic_outages()
-            for o in snapshot.outages:
-                if o["status"] != "active":
-                    continue
-                try:
-                    analysis = analyze_outage(tree, active, o["outage_id"])
-                except (DataError, KeyError):
-                    continue
-                for leaf in analysis.leaves:
-                    rows.append([
-                        o["outage_id"], o["node"], o["start_min"], o["end_min"],
-                        leaf.leaf, leaf.households,
-                        iv.total_length(leaf.restored),
-                        leaf.restored_household_minutes,
-                        iv.total_length(leaf.still_blocked),
-                        leaf.still_blocked_household_minutes,
-                        ";".join(bid for bid, _ in leaf.blockers),
-                        "|".join(f"[{s},{e})" for s, e in leaf.restored),
-                        "|".join(f"[{s},{e})" for s, e in leaf.still_blocked),
-                        "|".join(
-                            f"{bid}[{','.join(f'[{s},{e})' for s, e in spans)}]"
-                            for bid, spans in leaf.blockers
-                        ),
-                    ])
+        if batch is not None:
+            for o, leaf in batch.leaf_impact_rows():
+                rows.append([
+                    o.outage_id, o.node, o.start, o.end,
+                    leaf.leaf, leaf.households,
+                    iv.total_length(leaf.restored),
+                    leaf.restored_household_minutes,
+                    iv.total_length(leaf.still_blocked),
+                    leaf.still_blocked_household_minutes,
+                    ";".join(bid for bid, _ in leaf.blockers),
+                    "|".join(f"[{s},{e})" for s, e in leaf.restored),
+                    "|".join(f"[{s},{e})" for s, e in leaf.still_blocked),
+                    "|".join(
+                        f"{bid}[{','.join(f'[{s},{e})' for s, e in spans)}]"
+                        for bid, spans in leaf.blockers
+                    ),
+                ])
         return _csv_response(
             rows,
             ["outage_id", "node", "start_min", "end_min", "leaf", "households",
@@ -719,20 +730,14 @@ def create_app(config: Optional[dict] = None) -> Flask:
     @app.get("/download/analysis.json")
     def download_analysis_json():
         snapshot, version = _download_snapshot("analysis")
-        tree = snapshot.tree
+        batch = _batch_analysis(snapshot)
         results = []
-        if tree is not None:
-            active = snapshot.active_logic_outages()
-            for o in snapshot.outages:
-                if o["status"] != "active":
-                    continue
-                try:
-                    analysis = analyze_outage(tree, active, o["outage_id"])
-                except (DataError, KeyError):
-                    continue
-                item = analysis.to_dict()
-                item["start_utc"] = minute_to_utc(o["start_min"])
-                item["end_utc"] = minute_to_utc(o["end_min"])
+        if batch is not None:
+            for outage_id in batch.order:
+                item = batch.analyses[outage_id].to_dict()
+                row = next(r for r in snapshot.outages if r["outage_id"] == outage_id)
+                item["start_utc"] = minute_to_utc(row["start_min"])
+                item["end_utc"] = minute_to_utc(row["end_min"])
                 results.append(item)
         payload = {
             "ledger_version": version,
