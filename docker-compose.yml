@@ -1,0 +1,22 @@
+services:
+  web:
+    build: .
+    image: outage-ledger:local
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_PATH: /app/data/ledger.db
+      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+    volumes:
+      - ledger-data:/app/data
+      - ./samples:/app/samples:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  ledger-data:

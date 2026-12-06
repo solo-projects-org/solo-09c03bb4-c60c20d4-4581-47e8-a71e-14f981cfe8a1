@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}停运单复电核算{% endblock %}</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1f2933; --muted: #61707e;
+    --line: #d8dee7; --accent: #145c8f; --accent-weak: #e8f1f8;
+    --ok: #17663a; --bad: #9b1c1c; --warn-bg: #fff7e0; --warn-line: #f0d37a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.55 -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
+  header.top { background: #103a57; color: #fff; padding: 14px 22px; display: flex;
+               flex-wrap: wrap; gap: 18px; align-items: baseline; }
+  header.top h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header.top nav a { color: #cfe3f1; margin-right: 16px; text-decoration: none; font-size: 13px; }
+  header.top nav a:hover { color: #fff; text-decoration: underline; }
+  .version { margin-left: auto; font-size: 12px; color: #cfe3f1; }
+  main { max-width: 1120px; margin: 20px auto 60px; padding: 0 18px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+          padding: 18px 20px; margin-bottom: 18px; }
+  .card h2 { font-size: 16px; margin: 0 0 10px; }
+  .card h3 { font-size: 14px; margin: 18px 0 8px; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 760px) { .grid2 { grid-template-columns: 1fr; } }
+  .flash { padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; }
+  .flash.ok { background: #e5f5eb; border: 1px solid #a9d9b9; color: var(--ok); }
+  .flash.error { background: #fdeaea; border: 1px solid #efb2b2; color: var(--bad); }
+  .flash.warn { background: var(--warn-bg); border: 1px solid var(--warn-line); color: #6b5200; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--line);
+           vertical-align: top; }
+  th { background: #f0f3f7; font-weight: 600; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .big { font-size: 26px; font-weight: 700; color: var(--accent); }
+  .stat { display: inline-block; margin-right: 32px; }
+  .stat .label { font-size: 12px; color: var(--muted); }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px;
+           background: var(--accent-weak); color: var(--accent); }
+  .badge.withdrawn { background: #eceff2; color: #6b7680; }
+  .badge.blocker { background: #fdeaea; color: var(--bad); }
+  textarea { width: 100%; min-height: 140px; font-family: ui-monospace, monospace;
+             font-size: 12px; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+  input[type=text], input[type=search], input[type=number] { border: 1px solid var(--line);
+             border-radius: 6px; padding: 6px 8px; font-size: 13px; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 6px;
+           padding: 7px 14px; font-size: 13px; cursor: pointer; }
+  button.secondary { background: #e8edf2; color: var(--text); }
+  button.danger { background: #9b1c1c; }
+  .inline-form { display: inline; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  .tabs a { padding: 6px 12px; border-radius: 6px; background: #e8edf2; color: var(--text);
+            text-decoration: none; font-size: 13px; }
+  .tabs a.active { background: var(--accent); color: #fff; }
+  .note { background: #f8fafc; border-left: 3px solid var(--accent); padding: 8px 12px;
+          font-size: 12.5px; color: #33414d; margin: 10px 0; }
+  .bars { margin: 6px 0 2px; }
+  .bar { height: 9px; background: #e6ebf1; border-radius: 5px; overflow: hidden; margin: 3px 0; }
+  .bar span { display: block; height: 100%; }
+  .bar.restored span { background: #2f9e5c; }
+  .bar.blocked span { background: #c0392b; }
+  .legend { font-size: 12px; color: var(--muted); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+              margin: 0 5px 0 12px; vertical-align: baseline; }
+  footer { text-align: center; color: var(--muted); font-size: 12px; padding: 20px; }
+  .empty { padding: 22px; text-align: center; color: var(--muted); }
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>停运单复电核算台账</h1>
+  <nav>
+    <a href="{{ url_for('index') }}">台账与导入</a>
+    <a href="{{ url_for('outages_list') }}">停运单查询</a>
+    <a href="{{ url_for('history_page') }}">变更历史</a>
+  </nav>
+  {% if snapshot is defined %}
+  <span class="version">已提交台账 v{{ snapshot.version }}{% if snapshot.updated_at %} · {{ snapshot.updated_at }}{% endif %}</span>
+  {% endif %}
+</header>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<footer>全部时段均为 UTC 整数分钟，区间含起不含止。户·分钟 = 末端户数 × 失电/恢复分钟。</footer>
+</body>
+</html>

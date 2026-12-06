@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}停运单查询 · 停运单复电核算{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>停运单查询（已提交台账 v{{ snapshot.version }}）</h2>
+  <form method="get" action="{{ url_for('outages_list') }}" class="row">
+    <input type="search" name="q" value="{{ query }}" placeholder="按单号或节点筛选…">
+    <select name="status">
+      <option value="" {% if not status %}selected{% endif %}>全部状态</option>
+      <option value="active" {% if status == 'active' %}selected{% endif %}>生效</option>
+      <option value="withdrawn" {% if status == 'withdrawn' %}selected{% endif %}>已撤回</option>
+    </select>
+    <button type="submit">查询</button>
+    {% if query or status %}<a class="small" href="{{ url_for('outages_list') }}">清除条件</a>{% endif %}
+  </form>
+
+  {% for w in warnings %}
+    <div class="flash warn">{{ w }}</div>
+  {% endfor %}
+
+  {% if rows %}
+  <table>
+    <thead>
+      <tr><th>单号</th><th>节点</th><th>起（UTC 分钟）</th><th>止（UTC 分钟）</th>
+          <th>时段</th><th>状态</th><th>版本</th><th></th></tr>
+    </thead>
+    <tbody>
+      {% for o in rows %}
+      <tr>
+        <td class="mono"><a href="{{ url_for('outage_detail', outage_id=o.outage_id) }}">{{ o.outage_id }}</a></td>
+        <td class="mono">{{ o.node }}</td>
+        <td class="num">{{ o.start_min }}</td>
+        <td class="num">{{ o.end_min }}</td>
+        <td class="small">{{ o.start_min|minute_utc }} → {{ o.end_min|minute_utc }}</td>
+        <td>
+          {% if o.status == 'active' %}<span class="badge">生效</span>
+          {% else %}<span class="badge withdrawn">已撤回</span>{% endif %}
+        </td>
+        <td class="small">r{{ o.revision }}</td>
+        <td><a class="small" href="{{ url_for('outage_detail', outage_id=o.outage_id) }}">核算</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">没有匹配的停运单。</div>
+  {% endif %}
+</div>
+{% endblock %}

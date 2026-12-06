@@ -1,0 +1,224 @@
+{% extends "base.html" %}
+{% block title %}{{ outage.outage_id }} · 停运单复电核算{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="row" style="justify-content: space-between">
+    <h2 style="margin:0">
+      停运单 <span class="mono">{{ outage.outage_id }}</span>
+      {% if outage.status == 'active' %}<span class="badge">生效</span>
+      {% else %}<span class="badge withdrawn">已撤回</span>{% endif %}
+    </h2>
+    <span class="small muted">台账版本 v{{ snapshot.version }} · 本单修正版本 r{{ outage.revision }}</span>
+  </div>
+  <p>
+    停运节点 <span class="mono">{{ outage.node }}</span> ·
+    时段 <span class="mono">{{ outage.start_min }}</span> → <span class="mono">{{ outage.end_min }}</span>
+    （UTC 分钟，含起不含止）<br>
+    <span class="small muted">{{ outage.start_min|minute_utc }} → {{ outage.end_min|minute_utc }}，
+      {{ (outage.end_min - outage.start_min)|duration }}，共 {{ outage.end_min - outage.start_min }} 分钟</span>
+  </p>
+
+  {% if error_message %}
+    <div class="flash error">操作未生效，以下仍为已提交台账 v{{ snapshot.version }} 的原结果：{{ error_message }}</div>
+  {% endif %}
+</div>
+
+{% if outage.status == 'withdrawn' %}
+<div class="card">
+  <h2>该停运单已撤回</h2>
+  <p class="muted">撤回的单不再参与任何核算，也不计入“阻断复电的单号”。如需恢复原时段，可在下方更正表单中重新提交（将自动重新生效）。</p>
+</div>
+{% elif analysis_error %}
+<div class="card">
+  <h2>无法核算</h2>
+  <div class="flash error">{{ analysis_error }}</div>
+</div>
+{% elif analysis %}
+<div class="card">
+  <h2>去掉本单、保留其他已提交停运单后的核算</h2>
+  <p class="small muted">仅核对本单原时段
+    {% for w in analysis.window %}<span class="mono">[{{ w[0] }}, {{ w[1] }})</span>{% if not loop.last %} ∪ {% endif %}{% endfor %}
+    与所辖末端（到电源路径经过节点 <span class="mono">{{ outage.node }}</span> 的末端）。
+    其他停运单保持生效，含本单时段与其重叠的部分。</p>
+
+  <div class="stat">
+    <div class="label">可恢复供电（户·分钟）</div>
+    <div class="big">{{ analysis.restored_household_minutes|hhmin }}</div>
+  </div>
+  <div class="stat">
+    <div class="label">仍失电（户·分钟）</div>
+    <div class="big" style="color:#9b1c1c">{{ analysis.still_blocked_household_minutes|hhmin }}</div>
+  </div>
+  <div class="stat">
+    <div class="label">所辖末端 / 仍失电末端</div>
+    <div class="big">{{ analysis.leaves|length }} / {{ analysis.still_blocked_leaves|length }}</div>
+  </div>
+
+  <div class="note">
+    核算口径：末端户数 ×（原单时段内去掉本单后恢复供电的分钟）。若是部分恢复（其他单只挡住其中几段），
+    恢复与仍失电按分钟分段分别累加；因此两者之和等于本单若单独造成失电的户·分钟。
+    时间跨度可达数周，全部按整数分钟区间运算，无浮点误差。
+  </div>
+  <h3>仍失电的末端、时段与阻断复电的全部单号</h3>
+  {% if analysis.still_blocked_leaves %}
+  <table>
+    <thead>
+      <tr><th>末端</th><th class="num">户数</th><th>仍失电时段（UTC，含起不含止）</th>
+          <th class="num">仍失电户·分钟</th><th>阻断复电的单号（及阻断时段）</th></tr>
+    </thead>
+    <tbody>
+      {% for li in analysis.still_blocked_leaves %}
+      <tr>
+        <td class="mono">{{ li.leaf }}</td>
+        <td class="num">{{ li.households }}</td>
+        <td class="small">
+          {% for seg in li.still_blocked %}
+            <div>{{ seg[0]|minute_utc }} → {{ seg[1]|minute_utc }}
+              <span class="muted">（{{ (seg[1]-seg[0])|duration }}，分钟 [{{ seg[0] }}, {{ seg[1] }})）</span></div>
+          {% endfor %}
+        </td>
+        <td class="num">{{ li.still_blocked_household_minutes|hhmin }}</td>
+        <td class="small">
+          {% for bid, spans in li.blockers %}
+            <div>
+              <span class="badge blocker"><a href="{{ url_for('outage_detail', outage_id=bid) }}"
+                 style="color:inherit;text-decoration:none">{{ bid }}</a></span>
+              {% for seg in spans %}
+                <span class="mono muted">[{{ seg[0] }}, {{ seg[1] }})</span>
+              {% endfor %}
+            </div>
+          {% endfor %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="flash ok">去掉本单后，所辖末端在原单时段内全部恢复供电。</div>
+  {% endif %}
+
+  <h3>所辖末端逐项明细</h3>
+  <table>
+    <thead>
+      <tr><th>末端</th><th class="num">户数</th><th>可恢复时段</th><th class="num">可恢复户·分钟</th>
+          <th>仍失电时段</th><th class="num">仍失电户·分钟</th></tr>
+    </thead>
+    <tbody>
+      {% for li in analysis.leaves %}
+      <tr>
+        <td class="mono">{{ li.leaf }}</td>
+        <td class="num">{{ li.households }}</td>
+        <td class="small">
+          {% if li.restored %}
+            {% for seg in li.restored %}
+              <div>{{ seg[0]|minute_utc }} → {{ seg[1]|minute_utc }}
+                <span class="muted">（{{ (seg[1]-seg[0])|duration }}）</span></div>
+            {% endfor %}
+          {% else %}<span class="muted">无</span>{% endif %}
+        </td>
+        <td class="num">{{ li.restored_household_minutes|hhmin }}</td>
+        <td class="small">
+          {% if li.still_blocked %}
+            {% for seg in li.still_blocked %}
+              <div>{{ seg[0]|minute_utc }} → {{ seg[1]|minute_utc }}
+                <span class="muted">（{{ (seg[1]-seg[0])|duration }}）</span></div>
+            {% endfor %}
+          {% else %}<span class="muted">全部恢复</span>{% endif %}
+        </td>
+        <td class="num">{{ li.still_blocked_household_minutes|hhmin }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if not analysis.leaves %}
+  <div class="empty">该节点下没有末端，本单不影响任何末端户数。</div>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="grid2">
+  <div class="card">
+    <h2>{% if outage.status == 'withdrawn' %}恢复 / 更正{% else %}更正{% endif %}本单</h2>
+    <p class="small muted">更正或恢复是单事务提交：校验失败则原台账与版本保持不变，页面继续显示原结果。</p>
+    <form method="post" action="{{ url_for('outage_correct', outage_id=outage.outage_id) }}">
+      <div class="row" style="margin-bottom:8px">
+        <label class="small">节点
+          <input type="text" name="node" value="{{ outage.node }}" required style="width:90px">
+        </label>
+        <label class="small">起（UTC 分钟）
+          <input type="number" name="start_min" value="{{ outage.start_min }}" required style="width:130px">
+        </label>
+        <label class="small">止（UTC 分钟）
+          <input type="number" name="end_min" value="{{ outage.end_min }}" required style="width:130px">
+        </label>
+      </div>
+      <div class="small muted" id="utc-preview"></div>
+      <div class="row" style="margin-top:10px">
+        <button type="submit">{% if outage.status == 'withdrawn' %}重新提交并生效{% else %}提交更正{% endif %}</button>
+      </div>
+    </form>
+  </div>
+
+  {% if outage.status == 'active' %}
+  <div class="card">
+    <h2>撤回本单</h2>
+    <p class="small muted">撤回后本单保留在台账中但不再参与核算；历史记录保留。</p>
+    <form method="post" action="{{ url_for('outage_withdraw', outage_id=outage.outage_id) }}">
+      <input type="text" name="note" placeholder="撤回原因（可选）" style="width:100%;margin-bottom:10px">
+      <button class="danger" type="submit"
+        onclick="return confirm('确认撤回停运单 {{ outage.outage_id }}？')">撤回</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>本单变更历史（按台账版本号顺序倒序）</h2>
+  {% if history %}
+  <table>
+    <thead><tr><th>时间</th><th>动作</th><th>原值</th><th>新值</th><th>台账版本</th><th>备注</th></tr></thead>
+    <tbody>
+      {% for h in history %}
+      <tr>
+        <td class="small">{{ h.created_at }}</td>
+        <td>{{ h.action }}</td>
+        <td class="small mono">
+          {% if h.from_node %}{{ h.from_node }} [{{ h.from_start }}, {{ h.from_end }}){% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td class="small mono">
+          {% if h.action == 'withdraw' %}<span class="muted">已撤回</span>
+          {% elif h.to_node %}{{ h.to_node }} [{{ h.to_start }}, {{ h.to_end }}){% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td>v{{ h.ledger_version }}</td>
+        <td class="small">{{ h.note or '' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">本单来自初次导入，尚无更正/撤回记录。</div>
+  {% endif %}
+</div>
+
+<script>
+(function () {
+  var start = document.querySelector('input[name=start_min]');
+  var end = document.querySelector('input[name=end_min]');
+  var out = document.getElementById('utc-preview');
+  function fmt(min) {
+    if (!Number.isFinite(min)) return '—';
+    var d = new Date(min * 60000);
+    return d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+  }
+  function update() {
+    var s = parseInt(start.value, 10), e = parseInt(end.value, 10);
+    var dur = e - s;
+    out.textContent = '起：' + fmt(s) + '　止：' + fmt(e) +
+      (Number.isFinite(dur) && dur > 0 ? '　时长 ' + dur + ' 分钟' : '　（止必须大于起）');
+  }
+  start.addEventListener('input', update);
+  end.addEventListener('input', update);
+  update();
+})();
+</script>
+{% endblock %}

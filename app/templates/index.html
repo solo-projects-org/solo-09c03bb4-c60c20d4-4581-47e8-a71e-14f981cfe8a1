@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+{% block title %}台账与导入 · 停运单复电核算{% endblock %}
+{% block content %}
+{% if snapshot.tree is none %}
+<div class="flash warn">台账尚未导入馈线树。请先导入单电源馈线树，再导入停运单。</div>
+{% elif tree_error %}
+<div class="flash error">馈线树校验失败：{{ tree_error }}</div>
+{% endif %}
+
+<div class="grid2">
+  <div class="card">
+    <h2>已提交台账</h2>
+    <div class="stat"><div class="label">台账版本</div><div class="big">v{{ snapshot.version }}</div></div>
+    <div class="stat"><div class="label">生效停运单</div><div class="big">{{ snapshot.active_outages|length }}</div></div>
+    <div class="stat"><div class="label">已撤回</div><div class="big">{{ snapshot.withdrawn_outages|length }}</div></div>
+    <div class="stat"><div class="label">末端节点 / 总户数</div><div class="big">{{ leaf_count }} / {{ households }}</div></div>
+
+    {% if latest %}
+    <h3>最近一次导入</h3>
+    <p class="small muted">
+      {{ latest.created_at }} · {{ latest.kind }} · {{ latest.filename or '粘贴内容' }}
+      · 提交为 v{{ latest.ledger_version }}
+      {% if latest.summary %}
+        <br>
+        {% for k, v in latest.summary.items() %}{{ k }}={{ v }} {% endfor %}
+      {% endif %}
+    </p>
+    {% endif %}
+
+    <h3>整批下载（同一份已提交台账 v{{ snapshot.version }}）</h3>
+    <div class="row small">
+      <a href="{{ url_for('download_ledger_csv') }}">台账 CSV</a>
+      <a href="{{ url_for('download_ledger_json') }}">台账 JSON</a>
+      <a href="{{ url_for('download_analysis_csv') }}">全部单核算汇总 CSV</a>
+      <a href="{{ url_for('download_analysis_by_leaf_csv') }}">全部单逐末端明细 CSV</a>
+      <a href="{{ url_for('download_analysis_json') }}">全部单核算 JSON</a>
+    </div>
+    <p class="small muted">每次请求开始时读取同一已提交台账快照；下载文件内的 ledger_version 与页面版本一致。</p>
+  </div>
+
+  <div class="card">
+    <h2>导入停运单</h2>
+    <form method="post" action="{{ url_for('import_outages_route') }}" enctype="multipart/form-data">
+      <p class="small muted">表头 <span class="mono">outage_id,node,start_min,end_min</span>
+        （或：单号,节点,起分钟,止分钟）。起止为 UTC 整数分钟。</p>
+      <div class="row">
+        <input type="file" name="file" accept=".csv,text/csv">
+        <button type="submit">导入停运单</button>
+      </div>
+      <div style="margin-top:8px">
+        <textarea name="text" placeholder="或直接粘贴 CSV 内容…"></textarea>
+      </div>
+      <p class="small muted">按单号合并：已存在的单号会被更新并重新生效，未出现在文件中的单保持不变。</p>
+    </form>
+  </div>
+</div>
+
+<div class="grid2">
+  <div class="card">
+    <h2>导入单电源馈线树</h2>
+    <form method="post" action="{{ url_for('import_tree_route') }}" enctype="multipart/form-data">
+      <p class="small muted">表头 <span class="mono">node,parent,households</span>
+        （或：节点,父节点,末端户数）。根（电源）的父节点留空；末端户数为 0 可省略。</p>
+      <div class="row">
+        <input type="file" name="file" accept=".csv,text/csv">
+        <button type="submit">导入馈线树</button>
+      </div>
+      <div style="margin-top:8px">
+        <textarea name="text" placeholder="或直接粘贴 CSV 内容…"></textarea>
+      </div>
+      <p class="small muted">导入新树会整体替换旧树；若已有停运单引用新树中不存在的节点，导入将被拒绝。</p>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>合并导入（树 + 停运单）</h2>
+    <form method="post" action="{{ url_for('import_combined_route') }}" enctype="multipart/form-data">
+      <p class="small muted">首列 <span class="mono">kind</span>（或：类型），值 <span class="mono">tree</span>
+        或 <span class="mono">outage</span>；其余列按上面两种格式排列。一次事务提交，树与停运单同时生效。</p>
+      <div class="row">
+        <input type="file" name="file" accept=".csv,text/csv">
+        <button type="submit">合并导入</button>
+      </div>
+      <div style="margin-top:8px">
+        <textarea name="text" placeholder="kind,node,parent,households / kind,outage_id,node,start_min,end_min…"></textarea>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <h2>当前馈线树</h2>
+  {% if snapshot.nodes %}
+  <table>
+    <thead><tr><th>节点</th><th>父节点</th><th class="num">末端户数</th></tr></thead>
+    <tbody>
+      {% for n in snapshot.nodes %}
+      <tr>
+        <td class="mono">{{ n.node }}</td>
+        <td class="mono">{{ n.parent or '（电源/根）' }}</td>
+        <td class="num">{{ n.households }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">尚未导入馈线树。</div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>最近变更</h2>
+  {% if history %}
+  <table>
+    <thead><tr><th>时间</th><th>单号</th><th>动作</th><th>变更后</th><th>台账版本</th></tr></thead>
+    <tbody>
+      {% for h in history %}
+      <tr>
+        <td class="small">{{ h.created_at }}</td>
+        <td><a href="{{ url_for('outage_detail', outage_id=h.outage_id) }}">{{ h.outage_id }}</a></td>
+        <td>{{ h.action }}</td>
+        <td class="small mono">
+          {% if h.to_node %}{{ h.to_node }} [{{ h.to_start }}, {{ h.to_end }})
+          {% elif h.action == 'withdraw' %}已撤回{% endif %}
+        </td>
+        <td>v{{ h.ledger_version }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">还没有变更记录。</div>
+  {% endif %}
+</div>
+{% endblock %}

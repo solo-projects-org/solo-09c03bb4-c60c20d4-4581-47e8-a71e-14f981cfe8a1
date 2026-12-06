@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}变更历史 · 停运单复电核算{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>变更历史（已提交台账 v{{ snapshot.version }}）</h2>
+  <p class="small muted">每次导入、更正、撤回都记录在案；失败的操作不会写入，也不会改变台账版本。</p>
+  {% if history %}
+  <table>
+    <thead><tr><th>时间</th><th>单号</th><th>动作</th><th>原值</th><th>新值</th><th>台账版本</th><th>备注</th></tr></thead>
+    <tbody>
+      {% for h in history %}
+      <tr>
+        <td class="small">{{ h.created_at }}</td>
+        <td><a href="{{ url_for('outage_detail', outage_id=h.outage_id) }}" class="mono">{{ h.outage_id }}</a></td>
+        <td>{{ h.action }}</td>
+        <td class="small mono">
+          {% if h.from_node %}{{ h.from_node }} [{{ h.from_start }}, {{ h.from_end }}){% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td class="small mono">
+          {% if h.action == 'withdraw' %}<span class="muted">已撤回</span>
+          {% elif h.to_node %}{{ h.to_node }} [{{ h.to_start }}, {{ h.to_end }}){% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td>v{{ h.ledger_version }}</td>
+        <td class="small">{{ h.note or '' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">还没有变更记录。</div>
+  {% endif %}
+</div>
+{% endblock %}
